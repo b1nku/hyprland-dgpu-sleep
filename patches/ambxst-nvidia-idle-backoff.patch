@@ -1,0 +1,192 @@
+diff --git a/backend/pkg/svc/systemmonitor/monitor.go b/backend/pkg/svc/systemmonitor/monitor.go
+index 773736e1..71c2b247 100644
+--- a/backend/pkg/svc/systemmonitor/monitor.go
++++ b/backend/pkg/svc/systemmonitor/monitor.go
+@@ -8,6 +8,7 @@ import (
+ 	"strconv"
+ 	"strings"
+ 	"sync"
++	"time"
+ )
+ 
+ // StaticInfo is the one-time detected hardware info.
+@@ -68,6 +69,9 @@ type Monitor struct {
+ 	gpuInfo   []GPUInfo
+ 	diskTypes map[string]string
+ 	updateMS  int
++
++	nvidiaMu sync.Mutex
++	nvidia   map[string]*nvidiaState // by PCI ID
+ }
+ 
+ func NewMonitor(disks []string, updateMS int) *Monitor {
+@@ -387,15 +391,7 @@ func (m *Monitor) sampleGPU() (usages []float64, temps []int) {
+ 		u, t := 0.0, -1
+ 		switch g.Vendor {
+ 		case "nvidia":
+-			if g.PowerPath != "" {
+-				data, err := os.ReadFile(g.PowerPath)
+-				if err == nil && strings.TrimSpace(string(data)) != "active" {
+-					usages = append(usages, 0.0)
+-					temps = append(temps, -1)
+-					continue
+-				}
+-			}
+-			u, t = nvidiaQuery(g.PCIID)
++			u, t = m.sampleNvidia(g, time.Now(), nvidiaQuery)
+ 		case "amd":
+ 			if data, err := os.ReadFile(filepath.Join("/sys/class/drm", g.Card, "device/gpu_busy_percent")); err == nil {
+ 				u, _ = strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
+diff --git a/backend/pkg/svc/systemmonitor/nvidia.go b/backend/pkg/svc/systemmonitor/nvidia.go
+new file mode 100644
+index 00000000..18698f16
+--- /dev/null
++++ b/backend/pkg/svc/systemmonitor/nvidia.go
+@@ -0,0 +1,70 @@
++package systemmonitor
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const (
++	// idle samples in a row before nvidia-smi queries are spaced out
++	nvidiaIdleSamples = 3
++	// Every nvidia-smi run restarts the driver's idle countdown (about 10 s), so
++	// polling faster than that keeps an unused GPU from ever suspending.
++	nvidiaIdleInterval = 30 * time.Second
++)
++
++// nvidiaState is the last nvidia-smi reading for one GPU.
++type nvidiaState struct {
++	usage     float64
++	temp      int
++	idle      int
++	lastQuery time.Time
++}
++
++// sampleNvidia reads a GPU without waking it when it is suspended, and without
++// keeping it awake when it is idle.
++func (m *Monitor) sampleNvidia(g GPUInfo, now time.Time, query func(string) (float64, int)) (float64, int) {
++	m.nvidiaMu.Lock()
++	defer m.nvidiaMu.Unlock()
++
++	if g.PowerPath != "" {
++		data, err := os.ReadFile(g.PowerPath)
++		if err == nil && strings.TrimSpace(string(data)) != "active" {
++			delete(m.nvidia, g.PCIID)
++			return 0, -1
++		}
++	}
++
++	st, ok := m.nvidia[g.PCIID]
++	if !ok {
++		st = &nvidiaState{}
++		if m.nvidia == nil {
++			m.nvidia = map[string]*nvidiaState{}
++		}
++		m.nvidia[g.PCIID] = st
++	}
++
++	if st.idle >= nvidiaIdleSamples && now.Sub(st.lastQuery) < nvidiaIdleInterval && canRuntimeSuspend(g) {
++		return st.usage, st.temp
++	}
++
++	st.usage, st.temp = query(g.PCIID)
++	st.lastQuery = now
++	if st.usage > 0 {
++		st.idle = 0
++	} else {
++		st.idle++
++	}
++	return st.usage, st.temp
++}
++
++// canRuntimeSuspend reports whether the kernel may power the GPU down when idle.
++func canRuntimeSuspend(g GPUInfo) bool {
++	if g.PowerPath == "" {
++		return false
++	}
++	data, err := os.ReadFile(filepath.Join(filepath.Dir(g.PowerPath), "control"))
++	return err == nil && strings.TrimSpace(string(data)) == "auto"
++}
+diff --git a/backend/pkg/svc/systemmonitor/nvidia_test.go b/backend/pkg/svc/systemmonitor/nvidia_test.go
+new file mode 100644
+index 00000000..eba62ac8
+--- /dev/null
++++ b/backend/pkg/svc/systemmonitor/nvidia_test.go
+@@ -0,0 +1,71 @@
++package systemmonitor
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestSampleNvidia(t *testing.T) {
++	// run samples every 2 s for the given time and returns the nvidia-smi count
++	run := func(t *testing.T, status, control string, usage float64, d time.Duration) int {
++		t.Helper()
++		dir := t.TempDir()
++		for name, v := range map[string]string{"runtime_status": status, "control": control} {
++			if err := os.WriteFile(filepath.Join(dir, name), []byte(v+"\n"), 0o600); err != nil {
++				t.Fatal(err)
++			}
++		}
++		m, calls := &Monitor{}, 0
++		g := GPUInfo{Vendor: "nvidia", PCIID: "gpu", PowerPath: filepath.Join(dir, "runtime_status")}
++		start := time.Unix(1000, 0)
++		for e := time.Duration(0); e < d; e += 2 * time.Second {
++			m.sampleNvidia(g, start.Add(e), func(string) (float64, int) { calls++; return usage, 40 })
++		}
++		return calls
++	}
++
++	for _, tc := range []struct {
++		name, status, control string
++		usage                 float64
++		want                  int
++	}{
++		{"suspended is never queried", "suspended", "auto", 0, 0},
++		{"idle backs off", "active", "auto", 0, 4}, // 0, 2, 4, then 34 s
++		{"busy keeps full rate", "active", "auto", 50, 30},
++		{"no runtime PM keeps full rate", "active", "on", 0, 30},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := run(t, tc.status, tc.control, tc.usage, time.Minute); got != tc.want {
++				t.Errorf("nvidia-smi calls in 60 s = %d, want %d", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestSampleNvidiaResumesWhenBusy(t *testing.T) {
++	dir := t.TempDir()
++	p := filepath.Join(dir, "runtime_status")
++	os.WriteFile(p, []byte("active"), 0o600)
++	os.WriteFile(filepath.Join(dir, "control"), []byte("auto"), 0o600)
++	m, calls, usage := &Monitor{}, 0, 0.0
++	q := func(string) (float64, int) { calls++; return usage, 40 }
++	g := GPUInfo{PCIID: "gpu", PowerPath: p}
++	now := time.Unix(1000, 0)
++	for range 3 {
++		m.sampleNvidia(g, now, q)
++	}
++	usage = 80
++	if u, _ := m.sampleNvidia(g, now.Add(2*time.Second), q); u != 0 || calls != 3 {
++		t.Fatalf("expected cached idle reading, got %v after %d calls", u, calls)
++	}
++	for i := range 3 {
++		if u, _ := m.sampleNvidia(g, now.Add(nvidiaIdleInterval+time.Duration(i)*2*time.Second), q); u != 80 {
++			t.Fatalf("usage = %v, want 80", u)
++		}
++	}
++	if calls != 6 {
++		t.Fatalf("calls = %d, want 6", calls)
++	}
++}

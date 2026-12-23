@@ -1,0 +1,6 @@
+# Raw test logs (results get summarised in README.md)
+phase0-*.log
+phase0-*.log.uevents
+
+# Upstream source checkouts
+src/

@@ -1,0 +1,17 @@
+--- a/hyprland.lua
++++ b/hyprland.lua
+@@ -3,0 +4,9 @@
++-- Normal apps use Intel; only things launched with prime-run use NVIDIA.
++-- Set at start, not as a plain hl.env: Hyprland itself must load the NVIDIA EGL
++-- driver or the HDMI port gets no signal. Keep this above everything that
++-- launches programs, so they inherit it.
++hl.on("hyprland.start", function()
++	hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
++	hl.env("__GLX_VENDOR_LIBRARY_NAME", "mesa")
++end)
++
+@@ -70,3 +79 @@
+--- Normal apps use Intel; only things launched with prime-run use NVIDIA
+-hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", "/usr/share/glvnd/egl_vendor.d/50_mesa.json")
+-hl.env("__GLX_VENDOR_LIBRARY_NAME", "mesa")
++-- The Intel-only EGL/GLX settings for apps are at the top of this file
