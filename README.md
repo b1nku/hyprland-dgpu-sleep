@@ -1,12 +1,50 @@
-# aquamarine-lazy-dgpu
+# hyprland-dgpu-sleep
 
 Let the NVIDIA dGPU on a hybrid laptop sleep under Hyprland while its HDMI
 port stays usable — the way Windows does it.
 
+## TL;DR: your NVIDIA dGPU never sleeps under Hyprland?
+
+**Symptom:** on battery the laptop draws ~8 W more than it should, and the
+dGPU is always awake, even with nothing connected to it.
+
+**Check** (use your dGPU's PCI address from `lspci`):
+
+```sh
+cat /sys/bus/pci/devices/0000:01:00.0/power/runtime_status   # want: suspended
+grep 'Video Memory' /proc/driver/nvidia/gpus/0000:01:00.0/power  # want: Off
+```
+
+You need `NVreg_DynamicPowerManagement=0x02` and `power/control` set to `auto`.
+
+**What it usually is NOT:** Hyprland or Xwayland holding `/dev/dri/card*` or
+the render node open. Open handles do not block runtime suspend, and
+aquamarine (0.16+) only builds a renderer on the dGPU when a monitor on it is
+connected.
+
+**What it usually IS:** something *using* the GPU in the background. Here it
+was a bar widget running `nvidia-smi` every 2 seconds (Ambxst's resource
+monitor; patch in `patches/`, upstream as
+[Axenide/Ambxst#298](https://github.com/Axenide/Ambxst/pull/298)). Look for
+`nvidia-smi`, NVML-based monitors, browsers or apps doing video decode on the
+dGPU. `sudo fuser -v /dev/nvidia*` shows who has the GPU open.
+
+**Second trap:** setting `__EGL_VENDOR_LIBRARY_FILENAMES` to Mesa only for the
+whole session also hides NVIDIA's EGL driver from Hyprland. The dGPU then
+sleeps, but HDMI gets no picture. Set it only for apps you start, not for
+Hyprland itself (`patches/hyprland-egl-env.patch`).
+
+**Good news:** at least on this laptop, a sleeping dGPU wakes the moment an
+HDMI cable is plugged in, shows a picture, and sleeps again ~10 s after
+unplugging. No compositor patch needed.
+
+Below is the full investigation, including the theory that turned out wrong.
+
 Status: **working** (2026-12-23). The dGPU sleeps in D3cold, plugging in HDMI wakes it
 and shows a picture, and unplugging lets it sleep again. Two local causes, no aquamarine patch needed:
 1. The Ambxst shell's `nvidia-smi` polling kept the dGPU awake.
-   Fix (installed): `patches/ambxst-nvidia-idle-backoff.patch`.
+   Fix (installed): `patches/ambxst-nvidia-idle-backoff.patch`,
+   submitted upstream as [Axenide/Ambxst#298](https://github.com/Axenide/Ambxst/pull/298).
 2. `hl.env("__EGL_VENDOR_LIBRARY_FILENAMES", mesa)` also hid the NVIDIA EGL driver
    from Hyprland itself, so HDMI got no signal.
    Fix (applied): `patches/hyprland-egl-env.patch`.
@@ -90,7 +128,9 @@ still held `card0` and `renderD129`. See Results, Phase 0b.
 - [x] After 3 idle readings, query `nvidia-smi` every 30 s instead of every
       2 s, only if the GPU's `power/control` is `auto`. Unit tests pass.
 - [x] Installed; after a new login the dGPU was in D3cold.
-- [ ] Send to Axenide/Ambxst (draft: `patches/ambxst-pr.md`).
+- [x] Sent upstream: [Axenide/Ambxst#298](https://github.com/Axenide/Ambxst/pull/298) (opened 2026-12-23).
+- [ ] Merged and released. Until then, an Ambxst update can undo the fix.
+- [x] Survives a reboot (2026-12-24, see Results).
 - [ ] Not tested: many repeated plug cycles,
       suspend/hibernate with HDMI attached or changed during sleep.
 
@@ -171,7 +211,39 @@ reproducible (2 of 2 unplugs with a picture). Harmless so far; cause not investi
 Same session, plugged in while the dGPU was in D3cold: picture appeared (D0);
 after unplugging, D3cold again in about 10 s.
 
+### After a reboot (2026-12-24)
+Fresh boot at 22:26 with both fixes in place, plus several suspend cycles.
+Nothing re-applied by hand.
+
+| Check | Result |
+|---|---|
+| Normal session, nothing on HDMI | `suspended`, `Video Memory: Off` |
+| HDMI plugged in while suspended | picture right away |
+| After unplugging | `suspended`, `Video Memory: Off` again |
+| Hyprland's open handles at that point | `card0` ×2, `renderD129` ×3 |
+
+So the dGPU sleeps **while Hyprland holds both the card and the render node
+open**. Open handles do not block runtime PM. What blocked it was active use
+(`nvidia-smi` polling).
+
+The unplug produced the `nv_flip == NULL` warning again (00:18:37), the
+3rd of 3 unplugs with a picture. Still harmless.
+
+Ruled out as the cause: on 2026-12-23 17:00 the NVIDIA modules were removed
+from the initramfs (for hibernation resume, unrelated to this project). The
+Phase 0b fix was already working at 17:51 in a boot that still loaded NVIDIA
+early, so that change did not cause the dGPU to sleep.
+
 ## Notes
 - `/proc/driver/nvidia/gpus/<bdf>/power` also shows `S0ix Power Management:
-  Status: Disabled`; enabling `NVreg_EnableS0ixPowerManagement=1` is a
-  separate (suspend) improvement, not part of this project.
+  Status: Disabled`. Enabling `NVreg_EnableS0ixPowerManagement=1` is a
+  separate (suspend) improvement, not part of this project. On this machine it
+  isn't needed while the dGPU sleeps: over 95 min of lid-closed s2idle on
+  2026-12-24 the platform spent 99.8 % in low-power idle
+  (`/sys/devices/system/cpu/cpuidle/low_power_idle_system_residency_us`).
+
+## License
+
+Scripts and documentation: MIT, see [LICENSE](LICENSE).
+`patches/ambxst-*.patch` modify [Ambxst](https://github.com/Axenide/Ambxst) and are
+licensed under the AGPL-3.0, like Ambxst itself.
