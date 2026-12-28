@@ -1,7 +1,7 @@
 # hyprland-dgpu-sleep
 
 Let the NVIDIA dGPU on a hybrid laptop sleep under Hyprland while its HDMI
-port stays usable — the way Windows does it.
+port stays usable, the way Windows does it.
 
 ## TL;DR: your NVIDIA dGPU never sleeps under Hyprland?
 
@@ -94,7 +94,7 @@ still held `card0` and `renderD129`. See Results, Phase 0b.
 **Does a dGPU in D3cold notice an HDMI cable being plugged in?**
 
 - **Yes** (the firmware routes HDMI hot-plug detection to an ACPI event / GPIO that wakes
-  the GPU — what Windows relies on): sleep and hot-plug can coexist. **This is the case here.**
+  the GPU, which is what Windows relies on): sleep and hot-plug can coexist. **This is the case here.**
 - **No**: nothing on Linux can see the cable while the GPU is fully off.
   Fallbacks would be periodic polling (wakes the GPU each time) or deciding
   at login. The patch would still help on hardware that does route HPD.
@@ -103,7 +103,7 @@ still held `card0` and `renderD129`. See Results, Phase 0b.
 
 ## Plan
 
-### Phase 0 — measure (5 minutes, needs an HDMI cable + any screen)
+### Phase 0: measure (5 minutes, needs an HDMI cable + any screen)
 - [x] Log out of Hyprland, switch to a TTY, run `./phase0-hpd-test.sh`.
 - [x] Confirm the dGPU reaches `suspended` with nothing holding it.
 - [x] Plug in HDMI while suspended: does the GPU wake? Is there a `drm`
@@ -111,7 +111,7 @@ still held `card0` and `renderD129`. See Results, Phase 0b.
 - [x] Unplug: does it return to `suspended`?
 - [x] Record the result below.
 
-### Phase 0b — find the real blocker
+### Phase 0b: find the real blocker
 - [x] In a normal Hyprland session, turn off Ambxst's resource monitor and see
       whether the dGPU suspends within ~30 s.
 - [x] It does. Then plug and unplug HDMI in that session; check that the display
@@ -119,12 +119,12 @@ still held `card0` and `renderD129`. See Results, Phase 0b.
 - `./phase0b-fd-test.sh` (TTY) was not needed. It tests the
       render node, the card node, and card + DRM master separately.
 
-### Phase 1 — read the code
+### Phase 1: read the code
 - [x] aquamarine 0.16.0: secondary renderer is already created and destroyed
       on demand.
 - [x] nvidia-drm 620.85.02: open / master paths.
 
-### Phase 2 — fix Ambxst
+### Phase 2: fix Ambxst
 - [x] After 3 idle readings, query `nvidia-smi` every 30 s instead of every
       2 s, only if the GPU's `power/control` is `auto`. Unit tests pass.
 - [x] Installed; after a new login the dGPU was in D3cold.
@@ -148,8 +148,8 @@ Cheap, but closes windows when you plug in mid-session.
 | | |
 |---|---|
 | Laptop | ASUS ROG Zephyrus G16 (2025), GU605CW |
-| iGPU | Intel Core Ultra 9 285H (Arc, i915) → `card1`, eDP-1, DP-1..3 |
-| dGPU | NVIDIA RTX 5080 Laptop (`0000:01:00.0`) → `card0`, HDMI-A-2, DP-4 |
+| iGPU | Intel Core Ultra 9 285H (Arc, i915), `card1`, eDP-1, DP-1..3 |
+| dGPU | NVIDIA RTX 5080 Laptop (`0000:01:00.0`), `card0`, HDMI-A-2, DP-4 |
 | Driver | nvidia 620.85.02, `NVreg_DynamicPowerManagement=0x02` |
 | Stack | Hyprland 0.57.2, aquamarine 0.16.0, kernel 7.3 (CachyOS) |
 
@@ -220,7 +220,7 @@ Nothing re-applied by hand.
 | Normal session, nothing on HDMI | `suspended`, `Video Memory: Off` |
 | HDMI plugged in while suspended | picture right away |
 | After unplugging | `suspended`, `Video Memory: Off` again |
-| Hyprland's open handles at that point | `card0` ×2, `renderD129` ×3 |
+| Hyprland's open handles at that point | 2 on `card0`, 3 on `renderD129` |
 
 So the dGPU sleeps **while Hyprland holds both the card and the render node
 open**. Open handles do not block runtime PM. What blocked it was active use
